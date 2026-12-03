@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { adminClient, adminConfigured } from "@/lib/server/admin";
-import { allValues, codeOk, finish, loadRequest, logEvent, sendNow, sendOtp } from "@/lib/server/signing";
+import { allValues, codeOk, finish, loadRequest, logEvent, notifySender, sendNow, sendOtp } from "@/lib/server/signing";
 import { evalFormula, fieldProblem, isShown, signersOf, type SignRecipient } from "@/lib/signing";
 
 export const runtime = "nodejs";
@@ -11,6 +11,12 @@ export const runtime = "nodejs";
 
 type Rec = SignRecipient & { otp_hash?: string | null; otp_expires_at?: string | null };
 const ipOf = (req: NextRequest) => (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || req.headers.get("x-real-ip") || null;
+/** How many times this signer did `action` in the last `minutes`. */
+async function recent(recipientId: string, action: string, minutes: number) {
+  const since = new Date(Date.now() - minutes * 60_000).toISOString();
+  const { count } = await adminClient().from("tms_sign_events").select("id", { count: "exact", head: true }).eq("recipient_id", recipientId).eq("action", action).gte("created_at", since);
+  return count || 0;
+}
 const mask = (email: string | null) => (email ? email.replace(/^(.)(.*)(@.*)$/, (_, a: string, b: string, c: string) => `${a}${"•".repeat(Math.min(6, b.length))}${c}`) : null);
 
 async function byToken(token: string) {
@@ -81,10 +87,15 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ token: str
   // ---- the code gate -------------------------------------------------------------------------
   if (body.action === "send_code") {
     if (me.verify !== "email") return NextResponse.json({ error: "No code is needed" }, { status: 400 });
+    // one code a minute, at most 5 every 15 minutes
+    if ((await recent(me.id, "code sent", 1)) >= 1) return NextResponse.json({ error: "A code was just sent. Check your email (and spam), or wait a minute to get a new one." }, { status: 429 });
+    if ((await recent(me.id, "code sent", 15)) >= 5) return NextResponse.json({ error: "Too many codes. Please wait 15 minutes." }, { status: 429 });
     const err = await sendOtp(me, request);
     return err ? NextResponse.json({ error: `The code couldn't be emailed (${err})` }, { status: 502 }) : NextResponse.json({ ok: true });
   }
   if (body.action === "verify") {
+    // 8 wrong tries lock the code for 15 minutes (codes can't be guessed)
+    if ((await recent(me.id, "wrong code", 15)) >= 8) return NextResponse.json({ error: "Too many wrong codes. Please wait 15 minutes and try again." }, { status: 429 });
     const fresh = (await adminClient().from("tms_sign_recipients").select("*").eq("id", me.id).single()).data as Rec;
     if (!codeOk(fresh, body.code || null)) {
       await logEvent({ request_id: request.id, recipient_id: me.id, action: "wrong code", ip, user_agent: ua });
@@ -109,6 +120,13 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ token: str
     await adminClient().from("tms_sign_recipients").update({ status: "declined", declined_reason: reason, ip, user_agent: ua }).eq("id", me.id);
     await adminClient().from("tms_sign_requests").update({ status: "declined" }).eq("id", request.id);
     await logEvent({ request_id: request.id, recipient_id: me.id, action: me.kind === "approver" ? "rejected" : "declined", detail: reason, ip, user_agent: ua });
+    // the page tells them TOSS has been told: tell the person who sent it
+    await notifySender(
+      request,
+      `Declined: ${request.title}`,
+      [`${me.name} declined "${request.title}" (SIGN-${request.number}).`, reason ? `Reason: ${reason}` : "No reason was given."],
+      req.nextUrl.origin,
+    );
     return NextResponse.json({ ok: true, status: "declined" });
   }
 
@@ -159,9 +177,21 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ token: str
   const fresh = await loadRequest(request.id);
   if (!fresh.req) return NextResponse.json({ ok: true, status: "signed" });
   if (!signersOf(fresh.recipients).some((r) => r.status !== "signed")) {
+    // two people finishing at the same moment: only one builds the signed copy and sends it
+    const { data: claim } = await adminClient()
+      .from("tms_sign_requests")
+      .update({ completed_at: now })
+      .eq("id", request.id)
+      .eq("status", "sent")
+      .is("completed_at", null)
+      .select("id")
+      .maybeSingle();
+    if (!claim) return NextResponse.json({ ok: true, status: "completed" });
     try {
       await finish(fresh.req, fresh.recipients);
     } catch (e) {
+      // let the next try (or TOSS) finish it
+      await adminClient().from("tms_sign_requests").update({ completed_at: null }).eq("id", request.id).eq("status", "sent");
       await logEvent({ request_id: request.id, action: "error", detail: `Signed copy failed: ${e instanceof Error ? e.message : "unknown"}` });
     }
     return NextResponse.json({ ok: true, status: "completed" });

@@ -9,6 +9,7 @@ import { cn } from "@/lib/format";
 import { evalFormula, fieldProblem, isShown, usDate, type PageSize, type RecipientKind, type SignField, type SignRole } from "@/lib/signing";
 import { PdfPages } from "@/components/signing/PdfPages";
 import { SignaturePad } from "@/components/signing/SignaturePad";
+import { reportSignError } from "@/lib/signReport";
 
 // TossSign: the page someone opens from their link (no TOSS Cloud login). A code first when one
 // is asked (access code or emailed code). Then the document with their fields: signatures,
@@ -87,6 +88,17 @@ export default function SignPage({ params }: { params: Promise<{ token: string }
   useEffect(() => {
     load();
   }, [load]);
+  // errors in the signer's browser go to the document's history (Vercel never sees them)
+  useEffect(() => {
+    const onError = (e: ErrorEvent) => reportSignError(token, "page", e.error || e.message);
+    const onRejection = (e: PromiseRejectionEvent) => reportSignError(token, "page (async)", e.reason);
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }, [token]);
 
   // Everything on the page right now (theirs + others'), with formulas worked out.
   const all = useMemo(() => {
@@ -111,7 +123,12 @@ export default function SignPage({ params }: { params: Promise<{ token: string }
     const r = await fetch(`/api/sign/public/${token}`, { method: "POST", headers: headers({ "Content-Type": "application/json" }), body: JSON.stringify(body) });
     const res = await r.json().catch(() => ({}));
     setBusy(false);
-    if (!r.ok) return setProblem(res.error || "Something went wrong. Please try again."), null;
+    if (!r.ok) {
+      setProblem(res.error || "Something went wrong. Please try again.");
+      // it was already answered, expired or closed (e.g. signed on another device): show where it stands
+      if (r.status === 409) load();
+      return null;
+    }
     return res;
   };
   const act = async (body: object) => {
@@ -184,7 +201,7 @@ export default function SignPage({ params }: { params: Promise<{ token: string }
       )}
 
       <div className="mb-2 flex items-center justify-between gap-2 text-xs text-fg-3">
-        <span>{view.pages.length} page{view.pages.length === 1 ? "" : "s"}</span>
+        <span>{`${view.pages.length} page${view.pages.length === 1 ? "" : "s"}`}</span>
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -195,7 +212,7 @@ export default function SignPage({ params }: { params: Promise<{ token: string }
           >
             <ZoomOut className="h-3.5 w-3.5" />
           </button>
-          <span className="tnum min-w-[42px] text-center font-medium text-fg-2">{zoom}%</span>
+          <span className="tnum min-w-[42px] text-center font-medium text-fg-2">{`${zoom}%`}</span>
           <button
             type="button"
             onClick={() => setZoom((z) => Math.min(220, z + 20))}
@@ -259,10 +276,12 @@ export default function SignPage({ params }: { params: Promise<{ token: string }
               {isSigner &&
                 (problems.length ? (
                   <button onClick={goNext} className="font-medium text-fg underline-offset-2 hover:underline">
-                    {problems.length} field{problems.length === 1 ? "" : "s"} to finish · {problems[0].p}
+                    {`${problems.length} field${problems.length === 1 ? "" : "s"} to finish · ${problems[0].p}`}
                   </button>
                 ) : (
-                  "All your fields are filled."
+                  // in its own element (and every changing text above is one piece): a page
+                  // translator replacing these words can't trip React when they change
+                  <span>All your fields are filled.</span>
                 ))}
               {isSigner && <Checkbox checked={agree} onChange={setAgree} className="mt-1 flex text-xs" label="I agree to sign this document electronically, and that my electronic signature is as valid as my handwritten one." />}
               {problem && <div className="mt-1 text-xs text-red-600">{problem}</div>}

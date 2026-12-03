@@ -51,6 +51,15 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ token: str
   if (!name) return NextResponse.json({ error: "Enter your full name" }, { status: 400 });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return NextResponse.json({ error: "Enter a valid email" }, { status: 400 });
 
+  // A leaked link can't be used to flood TossSign: 3 copies per email and 40 per link each hour.
+  const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const [{ count: perLink }, { count: perEmail }] = await Promise.all([
+    adminClient().from("tms_sign_requests").select("id", { count: "exact", head: true }).eq("link_id", link.id).gte("created_at", hourAgo),
+    adminClient().from("tms_sign_recipients").select("id, tms_sign_requests!inner(link_id)", { count: "exact", head: true }).eq("tms_sign_requests.link_id", link.id).ilike("email", email).gte("created_at", hourAgo),
+  ]);
+  if ((perEmail || 0) >= 3) return NextResponse.json({ error: "You already started this document. Check your email for the link." }, { status: 429 });
+  if ((perLink || 0) >= 40) return NextResponse.json({ error: "Too many people are using this link right now. Please try again in an hour." }, { status: 429 });
+
   const role = link.roles[0]?.key || "signer";
   // The visitor's own name / email / phone fill the fields that ask for them.
   const values: Record<string, string> = { ...link.values };
