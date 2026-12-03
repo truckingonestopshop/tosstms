@@ -13,11 +13,42 @@ const BUCKET = "tms-docs";
 const db = () => adminClient();
 export const BRAND = "TossSign";
 
-export const linkFor = (origin: string, token: string) => `${(process.env.NEXT_PUBLIC_APP_URL || origin).replace(/\/+$/, "")}/sign/${token}`;
+/** The live TOSS Cloud address: signing links always point here (not at a preview / *.vercel.app address the sender happened to use). */
+const CANONICAL = "https://www.tosscloud.tech";
+export function appBase(origin: string) {
+  const set = (process.env.NEXT_PUBLIC_APP_URL || "").trim().replace(/\/+$/, "");
+  if (set && !/\.vercel\.app$/i.test(set)) return set;
+  try {
+    const host = new URL(origin).hostname;
+    // working on this computer: keep links local
+    if (host === "localhost" || host === "127.0.0.1" || host.endsWith(".localhost")) return origin.replace(/\/+$/, "");
+  } catch {
+    /* fall through */
+  }
+  return CANONICAL;
+}
+export const linkFor = (origin: string, token: string) => `${appBase(origin)}/sign/${token}`;
 export const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
 export async function logEvent(e: Partial<SignEvent> & { request_id: string; action: string }) {
   await db().from("tms_sign_events").insert(e);
+}
+
+/** Emails the TOSS member who sent the document (declined, completed). Never throws. */
+export async function notifySender(req: Pick<SignRequest, "id" | "title" | "number"> & { created_by?: string | null }, subject: string, lines: string[], origin: string) {
+  try {
+    if (!req.created_by) return;
+    const { data: m } = await db().from("tms_members").select("email, full_name").eq("user_id", req.created_by).maybeSingle();
+    const to = (m as { email?: string } | null)?.email;
+    if (!to) return;
+    await sendEmail({
+      to,
+      subject,
+      html: mailHtml({ heading: subject, lines, button: { label: "Open in TossSign", href: `${appBase(origin)}/signing` } }),
+    });
+  } catch (e) {
+    console.error("notify sender", e instanceof Error ? e.message : e);
+  }
 }
 
 export async function loadRequest(id: string) {
@@ -269,6 +300,12 @@ export async function finish(req: SignRequest, recipients: SignRecipient[]) {
       html: mailHtml({ heading: `${req.title} is complete`, lines: [`Hi ${r.name},`, `Everyone has finished. The signed copy is attached for your records (sealed by ${BRAND}).`] }),
       attachments: [{ filename: name, content: signed }],
     });
+  }
+  // and the TOSS member who sent it (unless they already got it as a recipient)
+  const { data: sender } = req.created_by ? await db().from("tms_members").select("email").eq("user_id", req.created_by).maybeSingle() : { data: null };
+  const senderEmail = ((sender as { email?: string } | null)?.email || "").toLowerCase();
+  if (senderEmail && !recipients.some((r) => (r.email || "").toLowerCase() === senderEmail)) {
+    await notifySender(req, `Completed: ${req.title}`, [`Everyone has signed "${req.title}" (SIGN-${req.number}).`, req.company_id ? "The signed copy is filed in the company's documents." : "The signed copy is in TossSign."], "");
   }
 }
 
